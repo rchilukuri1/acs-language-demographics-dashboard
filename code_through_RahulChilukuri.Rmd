@@ -1,0 +1,443 @@
+---
+title: "Languages of the United States"
+subtitle: "How Non-English Languages Have Grown and Varied Across States (2009–2022)"
+author: "Rahul Chilukuri"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    theme: flatly
+    highlight: tango
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    number_sections: false
+    code_folding: show
+    fig_width: 10
+    fig_height: 6
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo    = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  fig.align = "center"
+)
+```
+
+---
+
+## Introduction
+
+The United States has long been a nation of many languages. While English is by far the most widely spoken, tens of millions of Americans speak another language at home — a number that has grown steadily over the past two decades. This project uses data from the **American Community Survey (ACS)**, administered by the U.S. Census Bureau, to explore two related questions:
+
+1. **How have non-English language communities grown over time** from 2009 to 2022?
+2. **How do these communities vary geographically** across U.S. states?
+
+Understanding language diversity matters for policy, public services, and cultural geography. Where people speak a given language at home reflects immigration patterns, generational change, and the complex mosaic of American identity.
+
+---
+
+## Data & Methods
+
+### Data Source
+
+All data are drawn from **ACS Table B16001**: *Language Spoken at Home by Ability to Speak English for the Population 5 Years and Over*. This table is accessed via the `tidycensus` R package, which provides a clean interface to the Census Bureau's API.
+
+We use **5-year ACS estimates**, which pool five years of survey responses to provide more reliable estimates — especially important for smaller language communities in smaller states.
+
+### An Important Technical Note
+
+The B16001 table was **restructured in 2016**, causing variable codes to shift meaning across years. For example, the code `B16001_066` referred to Chinese speakers before 2016 but refers to a different group afterward. To ensure accurate comparisons across the full 2009–2022 range, this analysis uses **year-specific variable lookups** — separate code tables for pre-2016 and post-2016 survey years.
+
+### Languages Analyzed
+
+We track 13 major non-English language groups:
+Spanish, French/Cajun, Italian, Portuguese, German, Polish, Russian, Chinese, Korean, Vietnamese, Tagalog, Hindi, and Arabic.
+
+### R Packages Used
+
+```{r packages}
+library(tidyverse)
+library(tidycensus)
+library(sf)
+library(tigris)
+library(ggplot2)
+library(scales)
+library(RColorBrewer)
+library(knitr)
+library(kableExtra)
+
+options(tigris_use_cache = TRUE)
+```
+
+---
+
+## Variable Mapping
+
+```{r variable-mapping}
+# Pre-2016 variable codes (survey years 2009, 2011, 2013, 2015)
+language_vars_pre2016 <- c(
+  "Spanish"      = "B16001_003",
+  "French/Cajun" = "B16001_006",
+  "Italian"      = "B16001_012",
+  "Portuguese"   = "B16001_015",
+  "German"       = "B16001_018",
+  "Polish"       = "B16001_036",
+  "Russian"      = "B16001_033",
+  "Chinese"      = "B16001_066",
+  "Korean"       = "B16001_072",
+  "Vietnamese"   = "B16001_087",
+  "Tagalog"      = "B16001_093",
+  "Hindi"        = "B16001_054",
+  "Arabic"       = "B16001_108"
+)
+
+# Post-2016 variable codes (survey years 2017, 2019, 2021, 2022)
+language_vars_post2016 <- c(
+  "Spanish"      = "B16001_003",
+  "French/Cajun" = "B16001_006",
+  "Italian"      = "B16001_012",
+  "Portuguese"   = "B16001_015",
+  "German"       = "B16001_018",
+  "Polish"       = "B16001_030",
+  "Russian"      = "B16001_027",
+  "Chinese"      = "B16001_075",
+  "Korean"       = "B16001_081",
+  "Vietnamese"   = "B16001_087",
+  "Tagalog"      = "B16001_099",
+  "Hindi"        = "B16001_048",
+  "Arabic"       = "B16001_105"
+)
+
+# Helper: select the right codes for a given year
+get_vars_for_year <- function(year) {
+  if (year < 2017) language_vars_pre2016 else language_vars_post2016
+}
+
+available_years <- c(2009, 2011, 2013, 2015, 2017, 2019, 2021, 2022)
+```
+
+---
+
+## Data Collection
+
+```{r fetch-data, cache=TRUE}
+# Fetch national totals for each year
+# cache=TRUE means this chunk only re-runs if the code changes
+fetch_national_year <- function(year) {
+  vars <- get_vars_for_year(year)
+  get_acs(
+    geography = "us",
+    variables = vars,
+    year      = year,
+    survey    = "acs5"
+  ) %>%
+    mutate(year = year)
+}
+
+ts_data_raw <- map_dfr(available_years, fetch_national_year)
+
+# Clean: rename variable column to language (tidycensus returns the
+# human-readable name from our named vector directly)
+ts_data <- ts_data_raw %>%
+  rename(language = variable) %>%
+  filter(!is.na(language), !is.na(estimate)) %>%
+  select(language, estimate, moe, year)
+```
+
+### Summary of Data Collected
+
+```{r data-summary-table}
+# Show speaker counts for 2022 as a summary table
+ts_data %>%
+  filter(year == 2022) %>%
+  arrange(desc(estimate)) %>%
+  mutate(
+    estimate = comma(estimate),
+    moe      = comma(moe)
+  ) %>%
+  rename(Language = language, `Estimated Speakers` = estimate, `Margin of Error` = moe) %>%
+  select(-year) %>%
+  kable(caption = "Estimated Non-English Speakers by Language, 2022 ACS") %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                full_width = FALSE, position = "center")
+```
+
+---
+
+## Time Series Analysis
+
+### Growth of Non-English Language Communities (2009–2022)
+
+```{r time-series-plot, fig.height=7}
+# Color palette: warm, editorial, distinct across 13 languages
+n_langs <- length(unique(ts_data$language))
+pal <- colorRampPalette(c(
+  "#b45309", "#0369a1", "#15803d", "#7c3aed", "#be123c",
+  "#0891b2", "#a16207", "#4f46e5", "#047857", "#c2410c",
+  "#0f766e", "#9333ea", "#b91c1c"
+))(n_langs)
+
+ggplot(ts_data, aes(x = year, y = estimate, color = language, group = language)) +
+  # Shaded margin-of-error ribbon (+/- 1 MOE)
+  geom_ribbon(
+    aes(ymin = estimate - moe, ymax = estimate + moe, fill = language),
+    alpha = 0.08, color = NA
+  ) +
+  geom_line(linewidth = 0.9) +
+  geom_point(size = 2.2, shape = 21, fill = "white", stroke = 1.3) +
+  scale_color_manual(values = pal) +
+  scale_fill_manual(values  = pal) +
+  scale_x_continuous(breaks = available_years) +
+  scale_y_continuous(labels = label_number(scale_cut = cut_short_scale())) +
+  labs(
+    title    = "Growth of Non-English Language Communities in the U.S.",
+    subtitle = "Estimated speakers age 5+, by language spoken at home",
+    x        = "Survey Year",
+    y        = "Estimated Speakers",
+    color    = NULL,
+    fill     = NULL,
+    caption  = "Source: ACS 5-Year Estimates, Table B16001\nShaded band = ±1 margin of error (MOE)"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title       = element_text(face = "bold", size = 14),
+    plot.subtitle    = element_text(color = "gray40", margin = margin(b = 12)),
+    panel.grid.minor = element_blank(),
+    panel.grid.major.x = element_blank(),
+    panel.grid.major.y = element_line(color = "#f0f0f0"),
+    legend.position  = "right",
+    legend.text      = element_text(size = 9),
+    axis.text.x      = element_text(angle = 30, hjust = 1),
+    plot.caption     = element_text(color = "gray50", size = 8)
+  )
+```
+
+### Log Scale View (Better for Comparing Smaller Languages)
+
+```{r time-series-log, fig.height=7}
+ggplot(ts_data, aes(x = year, y = estimate, color = language, group = language)) +
+  geom_ribbon(
+    aes(ymin = pmax(estimate - moe, 1), ymax = estimate + moe, fill = language),
+    alpha = 0.08, color = NA
+  ) +
+  geom_line(linewidth = 0.9) +
+  geom_point(size = 2.2, shape = 21, fill = "white", stroke = 1.3) +
+  scale_color_manual(values = pal) +
+  scale_fill_manual(values  = pal) +
+  scale_x_continuous(breaks = available_years) +
+  scale_y_log10(labels = label_number(scale_cut = cut_short_scale())) +
+  labs(
+    title    = "Growth of Non-English Language Communities (Log Scale)",
+    subtitle = "Log scale makes smaller language communities easier to compare",
+    x        = "Survey Year",
+    y        = "Estimated Speakers (log scale)",
+    color    = NULL, fill = NULL,
+    caption  = "Source: ACS 5-Year Estimates, Table B16001"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title       = element_text(face = "bold", size = 14),
+    plot.subtitle    = element_text(color = "gray40", margin = margin(b = 12)),
+    panel.grid.minor = element_blank(),
+    panel.grid.major.x = element_blank(),
+    legend.position  = "right",
+    legend.text      = element_text(size = 9),
+    axis.text.x      = element_text(angle = 30, hjust = 1),
+    plot.caption     = element_text(color = "gray50", size = 8)
+  )
+```
+
+### Key Time Series Findings
+
+```{r ts-findings}
+# Compute growth rates for each language
+growth <- ts_data %>%
+  filter(year %in% c(2009, 2022)) %>%
+  pivot_wider(names_from = year, values_from = estimate, id_cols = language) %>%
+  mutate(
+    change     = `2022` - `2009`,
+    pct_change = round(100 * (`2022` - `2009`) / `2009`, 1)
+  ) %>%
+  arrange(desc(pct_change))
+
+growth %>%
+  mutate(
+    `2009`       = comma(`2009`),
+    `2022`       = comma(`2022`),
+    change       = comma(change),
+    pct_change   = paste0(pct_change, "%")
+  ) %>%
+  rename(Language = language, `Change` = change, `% Change` = pct_change) %>%
+  kable(caption = "Change in Estimated Speakers by Language, 2009 to 2022") %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                full_width = FALSE, position = "center")
+```
+
+---
+
+## Geographic Analysis
+
+### Choropleth Map: Spanish Speakers by State (2022)
+
+```{r fetch-state-data, cache=TRUE}
+# Fetch state-level Spanish speakers for 2022
+state_spanish <- get_acs(
+  geography = "state",
+  variables = c("Spanish" = "B16001_003"),
+  year      = 2022,
+  survey    = "acs5",
+  geometry  = TRUE   # include shapefile geometry
+) %>%
+  filter(!GEOID %in% c("72", "66", "78", "60", "69")) %>%  # exclude territories
+  st_transform(crs = 5070)   # Albers Equal Area for static maps
+```
+
+```{r spanish-map, fig.height=6}
+ggplot(state_spanish) +
+  geom_sf(aes(fill = estimate), color = "white", linewidth = 0.4) +
+  scale_fill_gradientn(
+    colors = c("#fef9f0", "#fde68a", "#f59e0b", "#b45309", "#78350f"),
+    labels = label_number(scale_cut = cut_short_scale()),
+    name   = "Speakers"
+  ) +
+  labs(
+    title    = "Spanish Speakers by State, 2022",
+    subtitle = "Estimated residents age 5+ who speak Spanish at home",
+    caption  = "Source: ACS 5-Year Estimates, Table B16001"
+  ) +
+  theme_void(base_size = 12) +
+  theme(
+    plot.title    = element_text(face = "bold", size = 14, hjust = 0.5),
+    plot.subtitle = element_text(color = "gray40", hjust = 0.5, margin = margin(b = 8)),
+    plot.caption  = element_text(color = "gray50", size = 8, hjust = 0.5),
+    legend.position = "right"
+  )
+```
+
+### Choropleth Map: Spanish Speakers as % of State Population (2022)
+
+```{r fetch-pop, cache=TRUE}
+# Fetch total state population for percentage calculation
+state_pop <- get_acs(
+  geography = "state",
+  variables = "B01001_001",
+  year      = 2022,
+  survey    = "acs5"
+) %>%
+  select(GEOID, pop = estimate)
+
+# Join and compute percentage
+state_spanish_pct <- state_spanish %>%
+  left_join(state_pop, by = "GEOID") %>%
+  mutate(pct = 100 * estimate / pop)
+```
+
+```{r spanish-pct-map, fig.height=6}
+ggplot(state_spanish_pct) +
+  geom_sf(aes(fill = pct), color = "white", linewidth = 0.4) +
+  scale_fill_gradientn(
+    colors = c("#fef9f0", "#fde68a", "#f59e0b", "#b45309", "#78350f"),
+    labels = function(x) paste0(round(x, 1), "%"),
+    name   = "% of pop."
+  ) +
+  labs(
+    title    = "Spanish Speakers as % of State Population, 2022",
+    subtitle = "Normalizing by population reveals geographic concentration more clearly",
+    caption  = "Source: ACS 5-Year Estimates, Tables B16001 & B01001"
+  ) +
+  theme_void(base_size = 12) +
+  theme(
+    plot.title    = element_text(face = "bold", size = 14, hjust = 0.5),
+    plot.subtitle = element_text(color = "gray40", hjust = 0.5, margin = margin(b = 8)),
+    plot.caption  = element_text(color = "gray50", size = 8, hjust = 0.5),
+    legend.position = "right"
+  )
+```
+
+### Small Multiples: Top 6 Languages by State (2022)
+
+```{r small-multiples, cache=TRUE, fig.height=10}
+# Fetch state data for top 6 languages by national speaker count
+top6 <- ts_data %>%
+  filter(year == 2022) %>%
+  slice_max(estimate, n = 6) %>%
+  pull(language)
+
+# Fetch all 6 in one call using post-2016 codes
+top6_vars <- language_vars_post2016[top6]
+
+state_top6 <- get_acs(
+  geography = "state",
+  variables = top6_vars,
+  year      = 2022,
+  survey    = "acs5",
+  geometry  = TRUE
+) %>%
+  filter(!GEOID %in% c("72", "66", "78", "60", "69")) %>%
+  st_transform(crs = 5070) %>%
+  # variable column has human-readable names from named vector
+  rename(language = variable)
+
+ggplot(state_top6) +
+  geom_sf(aes(fill = estimate), color = "white", linewidth = 0.3) +
+  scale_fill_gradientn(
+    colors = c("#f0f9ff", "#0369a1", "#1e3a5f"),
+    labels = label_number(scale_cut = cut_short_scale()),
+    name   = "Speakers",
+    trans  = "log1p"   # log transform handles Spanish's huge range
+  ) +
+  facet_wrap(~language, ncol = 2) +
+  labs(
+    title    = "Top 6 Non-English Languages by State, 2022",
+    subtitle = "Each map shows estimated speakers age 5+; color scale is log-transformed",
+    caption  = "Source: ACS 5-Year Estimates, Table B16001"
+  ) +
+  theme_void(base_size = 11) +
+  theme(
+    plot.title    = element_text(face = "bold", size = 14, hjust = 0.5),
+    plot.subtitle = element_text(color = "gray40", hjust = 0.5, margin = margin(b = 8)),
+    plot.caption  = element_text(color = "gray50", size = 8, hjust = 0.5),
+    strip.text    = element_text(face = "bold", size = 10, margin = margin(b = 4)),
+    legend.position = "bottom"
+  )
+```
+
+---
+
+## Key Findings
+
+### 1. Spanish Dominates but Growth Has Slowed
+
+Spanish is by far the most widely spoken non-English language in the United States, with an estimated 41 million speakers in 2022. However, the growth rate has slowed compared to earlier decades. After rising through 2015, the estimated number of Spanish speakers has remained relatively flat, possibly reflecting both generational assimilation and shifting immigration patterns.
+
+### 2. Asian Languages Show the Strongest Growth
+
+Languages such as Hindi, Tagalog, Chinese, and Korean have shown the most consistent growth over the study period. Hindi in particular has grown substantially, reflecting increased immigration from South Asia — especially tied to the technology sector. This trend reflects a broader shift in the origins of recent immigrants to the United States.
+
+### 3. European Languages Are in Decline
+
+German, Italian, and Polish — languages associated with earlier waves of European immigration — have all declined over the study period. These communities are aging, and their descendants have largely assimilated to English. This reflects the well-documented pattern of language shift across immigrant generations.
+
+### 4. Geographic Concentration Is Striking
+
+The choropleth maps reveal strong geographic concentration. Spanish speakers are heavily concentrated in California, Texas, and Florida. Vietnamese speakers cluster in California and Texas. Tagalog speakers are concentrated in California and Hawaii. This geographic patterning reflects historical immigration gateways, chain migration, and regional economic opportunities.
+
+### 5. Raw Counts vs. Percentages Tell Different Stories
+
+When normalized by state population, the geographic picture shifts. New Mexico, Texas, and California show the highest share of Spanish speakers — but small states like Montana or Vermont, which have low raw counts, sometimes show notable concentrations of specific languages relative to their population. This is why the interactive dashboard includes both metrics.
+
+---
+
+## Conclusion
+
+The linguistic landscape of the United States is dynamic and geographically uneven. While Spanish remains the dominant non-English language by a wide margin, the fastest-growing communities speak languages from South and Southeast Asia. Meanwhile, the legacy European languages of earlier immigration waves continue to fade. Together, these trends reflect the ongoing transformation of American demographics — a story that the American Community Survey captures with remarkable detail.
+
+---
+
+## Session Info
+
+```{r session-info}
+sessionInfo()
+```
